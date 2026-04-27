@@ -1,0 +1,110 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function isMaster() {
+      return isAuthenticated() && 
+        (
+          ('email' in request.auth.token && request.auth.token.email.lower() == "dorivaldorion@gmail.com") ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'master')
+        );
+    }
+
+    function isAdmin() {
+      return isMaster() || (isAuthenticated() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin');
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+    
+    function isValidUser() {
+      return hasOnlyAllowedFields(['name', 'email', 'phone', 'role', 'createdAt']) &&
+             request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 100 &&
+             (!('email' in request.resource.data) || (request.resource.data.email is string && request.resource.data.email.size() <= 100)) &&
+             (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 20)) &&
+             request.resource.data.role in ['master', 'admin', 'client'] &&
+             request.resource.data.createdAt is number;
+    }
+
+    function isValidProduct() {
+      return hasOnlyAllowedFields(['name', 'description', 'price', 'category', 'imageUrl']) &&
+             request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() < 100 &&
+             request.resource.data.description is string && request.resource.data.description.size() <= 500 &&
+             request.resource.data.price is number && request.resource.data.price >= 0 &&
+             request.resource.data.category is string && request.resource.data.category.size() > 0 && request.resource.data.category.size() < 50 &&
+             request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 1048576; // 1MB for base64
+    }
+
+    function isValidOrder() {
+      return hasOnlyAllowedFields(['userId', 'customerName', 'customerPhone', 'orderType', 'address', 'paymentMethod', 'observations', 'items', 'total', 'status', 'createdAt']) &&
+             request.resource.data.userId is string && 
+             (isAuthenticated() ? request.resource.data.userId == request.auth.uid : request.resource.data.userId == 'anonymous') &&
+             request.resource.data.customerName is string && request.resource.data.customerName.size() > 0 && request.resource.data.customerName.size() < 100 &&
+             request.resource.data.customerPhone is string && request.resource.data.customerPhone.size() > 0 && request.resource.data.customerPhone.size() <= 20 &&
+             (!('orderType' in request.resource.data) || (request.resource.data.orderType is string && request.resource.data.orderType in ['delivery', 'pickup'])) &&
+             (!('address' in request.resource.data) || (request.resource.data.address is string && request.resource.data.address.size() <= 200)) &&
+             (!('paymentMethod' in request.resource.data) || (request.resource.data.paymentMethod is string && request.resource.data.paymentMethod.size() <= 50)) &&
+             (!('observations' in request.resource.data) || (request.resource.data.observations is string && request.resource.data.observations.size() <= 500)) &&
+             request.resource.data.items is list && request.resource.data.items.size() > 0 && request.resource.data.items.size() <= 50 &&
+             request.resource.data.total is number && request.resource.data.total >= 0 &&
+             request.resource.data.status in ['pending', 'preparing', 'completed', 'cancelled'] &&
+             request.resource.data.createdAt is number;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /invites/{inviteId} {
+      allow get: if isAuthenticated() && (('email' in request.auth.token && request.auth.token.email == inviteId) || isMaster());
+      allow list: if isMaster();
+      allow create, update: if isMaster();
+      allow delete: if isAuthenticated() && (('email' in request.auth.token && request.auth.token.email == inviteId) || isMaster());
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isMaster();
+      allow create: if isAuthenticated() && isOwner(userId) && isValidUser() && 
+                    (
+                      request.resource.data.role == 'client' || 
+                      isMaster() ||
+                      (
+                        'email' in request.auth.token &&
+                        exists(/databases/$(database)/documents/invites/$(request.auth.token.email)) &&
+                        get(/databases/$(database)/documents/invites/$(request.auth.token.email)).data.role == request.resource.data.role
+                      )
+                    );
+      allow update: if isAuthenticated() && isValidUser() && 
+                    request.resource.data.createdAt == resource.data.createdAt &&
+                    (
+                      (isOwner(userId) && request.resource.data.role == resource.data.role) || 
+                      isMaster()
+                    );
+      allow delete: if isMaster();
+    }
+
+    match /products/{productId} {
+      allow read: if true; // Publicly readable menu
+      allow create, update, delete: if isAdmin() && (request.method == 'delete' || isValidProduct());
+    }
+
+    match /orders/{orderId} {
+      allow read: if (isAuthenticated() && isOwner(resource.data.userId)) || isAdmin();
+      allow create: if isValidOrder();
+      allow update: if isAdmin() && isValidOrder() && request.resource.data.userId == resource.data.userId && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+  }
+}
